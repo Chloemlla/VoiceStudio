@@ -1,3 +1,4 @@
+import { LibraryEmptyState } from '@/components/library-empty-state';
 import { ProjectHandoff } from './project-handoff';
 import { SecondarySidebar } from '@/components/workspace-sidebar';
 import { WorkspaceHeader } from '@/components/app-shell/workspace-header';
@@ -15,8 +16,8 @@ import {
   type Mode,
 } from '../longform/longform-session';
 import { projectLibrary } from '../longform/project-library';
-import { Fragment, useEffect, useMemo, useRef, useState } from 'react';
-import { useLocation, useNavigate, useSearch } from '@tanstack/react-router';
+import { Fragment, useEffect, useLayoutEffect, useMemo, useRef, useState } from 'react';
+import { Link, useLocation, useNavigate, useSearch } from '@tanstack/react-router';
 import { dubProjectsQuery, longformProjectsQuery } from './project-queries';
 import { useQuery, useQueryClient } from '@tanstack/react-query';
 import { useTranslation } from 'react-i18next';
@@ -36,7 +37,7 @@ import {
   SearchIcon,
   TrashIcon,
 } from 'lucide-react';
-import { Button } from '@/components/ui/button';
+import { Button, buttonVariants } from '@/components/ui/button';
 import {
   Dialog,
   DialogContent,
@@ -67,10 +68,12 @@ import {
 import { preferredTranscript } from '@shared/utils/transcriptionFormat';
 import {
   useDubSession,
+  dubSession,
   openDubProject,
   attachDubProject,
   detachDubProject,
 } from '../dub/dub-session';
+import { dubInputSelection, useHasStagedDubInputs } from '../dub/dub-input-selection';
 import { timestamp, type DubProject } from './project-format';
 import { RenderDisclosure, renderRecipe, type RenderRecord } from './render-details';
 
@@ -81,6 +84,22 @@ import {
   type Filter,
   type LibraryKind,
 } from './library-filter';
+
+const DUB = { to: '/dub', label: 'nav.dub' } as const;
+const STORIES = { to: '/stories', label: 'nav.stories' } as const;
+const AUDIOBOOK = { to: '/audiobook', label: 'projects.audiobook' } as const;
+const VOICE = { to: '/clone', label: 'nav.clone' } as const;
+
+const EMPTY_DESTINATIONS = {
+  all: [DUB, STORIES, AUDIOBOOK],
+  dub: [DUB],
+  stories: [STORIES],
+  audiobooks: [AUDIOBOOK],
+  profiles: [VOICE, { to: '/design', label: 'nav.design' }],
+  transcripts: [{ to: '/transcriptions', label: 'nav.transcribe' }],
+  history: [VOICE],
+  exports: [DUB, AUDIOBOOK],
+} as const satisfies Record<Filter, readonly { to: string; label: string }[]>;
 
 interface ExportRecord {
   id: string;
@@ -114,6 +133,7 @@ function when(value: number): string {
 }
 
 export function ProjectsPage() {
+  const hasStagedInputs = useHasStagedDubInputs();
   const { t } = useTranslation();
   const navigate = useNavigate();
   const projectSearch = useSearch({
@@ -134,6 +154,7 @@ export function ProjectsPage() {
   const history = useHistory();
   const [transcripts, setTranscripts] = useState<TranscriptEntry[]>(loadTranscriptions);
   const [rename, setRename] = useState('');
+  const searchInput = useRef<HTMLInputElement>(null);
   const [search, setSearch] = useState(projectSearch);
   const [filter, setFilter] = useState<Filter>('all');
   const [view, setView] = useState<'grid' | 'list'>('list');
@@ -150,6 +171,8 @@ export function ProjectsPage() {
   const scrollRef = useRef<HTMLElement>(null);
   const [busy, setBusy] = useState(false);
   const pending = useRef(false);
+  const projectLoad = useRef<AbortController | null>(null);
+  useLayoutEffect(() => () => projectLoad.current?.abort(), []);
   const [error, setError] = useState<string | null>(null);
   const query = useQuery(dubProjectsQuery);
   const books = useQuery(longformProjectsQuery);
@@ -229,8 +252,25 @@ export function ProjectsPage() {
             });
           }
         } else {
-          const project = await apiJson<DubProject>(path);
-          if (!openDubProject(project)) throw new Error('Dubbing work is active');
+          const snapshot = dubSession.state;
+          const selectedInputs = dubInputSelection.state;
+          const controller = new AbortController();
+          projectLoad.current = controller;
+          let project: DubProject;
+          try {
+            project = await apiJson<DubProject>(path, { signal: controller.signal });
+          } catch (error) {
+            if (controller.signal.aborted) return;
+            throw error;
+          } finally {
+            projectLoad.current = null;
+          }
+          if (controller.signal.aborted) return;
+          if (dubSession.state !== snapshot || dubInputSelection.state !== selectedInputs) {
+            throw new Error(t('projects.draft_changed'));
+          }
+          if (longformSession.state.active) throw new Error(t('audiobook.blocked.busy'));
+          if (!openDubProject(project)) throw new Error(t('sidebarTools.wait'));
           await navigate({ to: '/dub' });
         }
       }
@@ -520,6 +560,7 @@ export function ProjectsPage() {
                 <Input
                   type="search"
                   className="pl-9"
+                  ref={searchInput}
                   aria-label={t('projects.search_placeholder')}
                   placeholder={t('projects.search_placeholder')}
                   value={search}
@@ -614,10 +655,47 @@ export function ProjectsPage() {
               />
             )}
             {loading && rows.length === 0 && <p role="status">{t('common.loading')}</p>}
-            {!loading && visible.length === 0 && (
-              <p className="py-12 text-center text-sm text-muted-foreground">
-                {search ? t('projects.no_matches', { query: search }) : t('projects.empty')}
-              </p>
+            {!failure && !loading && visible.length === 0 && (
+              <LibraryEmptyState
+                icon={
+                  search.trim() ? SearchIcon : filterItems.find((item) => item.id === filter)!.icon
+                }
+                title={
+                  search.trim()
+                    ? t('projects.no_matches', { query: search.trim() })
+                    : t(
+                        filter === 'all' ||
+                          filter === 'dub' ||
+                          filter === 'stories' ||
+                          filter === 'audiobooks'
+                          ? 'projects.empty'
+                          : 'common.empty',
+                      )
+                }
+              >
+                {search.trim() ? (
+                  <Button
+                    variant="outline"
+                    size="sm"
+                    onClick={() => {
+                      setSearch('');
+                      searchInput.current?.focus();
+                    }}
+                  >
+                    {t('languagePicker.clearSearch')}
+                  </Button>
+                ) : (
+                  EMPTY_DESTINATIONS[filter].map(({ to, label }) => (
+                    <Link
+                      key={to}
+                      to={to}
+                      className={buttonVariants({ variant: 'outline', size: 'sm' })}
+                    >
+                      {t(label)}
+                    </Link>
+                  ))
+                )}
+              </LibraryEmptyState>
             )}
             <div>
               {(() => {
@@ -831,7 +909,12 @@ export function ProjectsPage() {
                               />
                             ) : (
                               <span className="flex-1">
-                                {t('projectActions.open', { name: row.name })}
+                                {t(
+                                  row.projectKind === 'dub' && hasStagedInputs
+                                    ? 'projectActions.open_discard_inputs'
+                                    : 'projectActions.open',
+                                  { name: row.name },
+                                )}
                               </span>
                             )}
                             <Button
