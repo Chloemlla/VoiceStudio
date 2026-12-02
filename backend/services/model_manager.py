@@ -904,7 +904,8 @@ async def run_on_gpu_pool_guarded(fn, *, what: str = "GPU job",
                 _fire_abandon_callback()
 
     from core.render_trace import bind as bind_render_trace
-    concurrent_fut = ex.submit(bind_render_trace(diagnostic_reports.bind_callable(_job, diagnostic_epoch)))
+    from core.api_activity import bind as bind_api_activity
+    concurrent_fut = ex.submit(bind_api_activity(bind_render_trace(diagnostic_reports.bind_callable(_job, diagnostic_epoch))))
     fut = asyncio.wrap_future(concurrent_fut, loop=loop)
 
     def _abandon() -> None:
@@ -3381,6 +3382,8 @@ async def get_model(*, allow_load: bool = True):
         if model is None:
             from core.run_sentinel import touch_activity
             touch_activity("model_load", "omnivoice-tts")
+            from core.api_activity import update_current
+            update_current(stage="loading_model")
             model = _load_model_exclusive()
         return model
 
@@ -3391,6 +3394,8 @@ async def get_model(*, allow_load: bool = True):
             # started so an unclean death is attributable by the next run.
             from core.run_sentinel import touch_activity
             touch_activity("model_load", "omnivoice-tts")
+            from core.api_activity import update_current
+            update_current(stage="loading_model")
             model = await _load_model_with_timeout()
     return model
 
@@ -3962,6 +3967,27 @@ def free_vram():
     if torch.cuda.is_available():
         _clear_cublas_workspaces(torch)
     release_device_cache(raise_on_failure=True)
+    _release_mlx_cache()
+
+
+def _release_mlx_cache() -> None:
+    """Return MLX's buffer cache to the system when MLX is in use (#4573).
+
+    MLX engines (MLX Whisper, mlx-audio TTS) allocate through MLX, not torch,
+    so torch's ``empty_cache`` never reaches the buffers MLX keeps for reuse.
+    Only already-freed buffers are returned; live arrays are untouched. MLX is
+    never imported here: a process that has not loaded it has nothing cached.
+    """
+    import sys
+
+    mx = sys.modules.get("mlx.core")
+    clear = getattr(mx, "clear_cache", None)
+    if clear is None:
+        return
+    try:
+        clear()
+    except Exception:  # noqa: BLE001 — freeing memory must never raise
+        logger.debug("clearing the MLX buffer cache failed", exc_info=True)
 
 
 def release_after_oom(error: BaseException) -> None:
