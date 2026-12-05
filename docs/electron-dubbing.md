@@ -341,8 +341,11 @@ imported cues keep their matched voice references: each transcription writes its
 its own folder.
 Interrupted preparation/generation offers Resume, which reads the existing task
 and replays its stream; generation is never resubmitted just because the UI reloaded.
-Interrupted transcription offers an explicit Retry against the existing prepared
-media, without uploading or preparing the source again. ASR restarts from the
+Interrupted or cancelled transcription offers an explicit Retry against the
+existing prepared media, without uploading or preparing the source again;
+Discard starts over. Retry appears in the recovery banner while a draft keeps
+that interrupted or cancelled run; a reopened project whose transcription never
+finished shows the same Retry transcription in its empty editor instead. ASR restarts from the
 beginning because its backend stream is request-scoped, not a replayable task. Batch language runs and advanced QC controls remain in `electron/PARITY.md`.
 
 Verification: `node electron/tests/dub-smoke.mjs` against the development renderer.
@@ -796,6 +799,13 @@ API: `DubRequest.auto_fit_overflow` defaults to `false` (opt-in). A
 both opaque tokens and job-root containment; they never point into mutable
 published-track caches. On filesystems supporting hard links, auditions reuse
 the existing WAV storage; other systems copy it.
+
+A `dub_timing_overflow` error event carries `speech_s` and `room_s` in seconds:
+the line's speech as it was measured, after any fitting its timing mode had
+applied, and the time it was allowed. The difference is how far the line ran
+over when it was measured, not an exact amount to change it by: Smart Fit
+accepts speech up to 20 ms longer than `room_s`, and a line whose text or cue
+changes is measured again.
 
 ### Project guide and generation review
 
