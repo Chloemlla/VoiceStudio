@@ -218,6 +218,16 @@
   background-clip: padding-box;
 }
 
+/* Menus and popovers: a thin scrollbar that shows only while the list scrolls
+   (see lib/scroll-reveal.ts), so a short glance at the choices stays clean. */
+.scroll-reveal {
+  scrollbar-width: thin;
+  scrollbar-color: transparent transparent;
+}
+.scroll-reveal[data-scrolling] {
+  scrollbar-color: color-mix(in srgb, var(--muted-foreground) 45%, transparent) transparent;
+}
+
 /* Pane headers form the native title bar; interactive controls remain clickable. */
 .workspace-titlebar {
   height: 52px;
@@ -274,7 +284,10 @@ body:has(.setup-community-footer) {
   /* + the top-right corner (account and notifications, account-corner.tsx). */
   padding-right: calc(148px + var(--corner-space, 0px));
 }
-.macos-notification-safe-area main .workspace-titlebar,
+/* A side pane's header is on the left, never under the account corner. */
+.macos-notification-safe-area
+  main
+  .workspace-titlebar:not([data-slot='secondary-sidebar-header']),
 .account-corner-safe {
   padding-right: calc(0.875rem + var(--corner-space, 0px));
 }

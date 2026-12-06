@@ -1,8 +1,8 @@
 import { hasNarrationSources } from './dub-page-helpers';
 import { DubSpeechReady } from './dub-speech-ready';
+import { DubRowAudioActions } from './dub-row-audio-actions';
 import { segmentTimeLabel } from './segment-time-label';
 import { Menu } from '@base-ui/react/menu';
-import { DisabledReason } from '@/components/disabled-reason';
 import { getDubTranslationError } from './transcript-issues';
 import { HighlightedText } from './segment-highlight';
 import { isImeComposing } from '@/lib/ime';
@@ -11,7 +11,6 @@ import {
   ChevronDownIcon,
   Clock3Icon,
   HeadphonesIcon,
-  LoaderCircleIcon,
   MergeIcon,
   MoreHorizontalIcon,
   PlusIcon,
@@ -30,6 +29,9 @@ import {
 import { useTranslation } from 'react-i18next';
 import type { DubSegment } from './dub-session';
 import type { DubTranscriptProps } from './dub-transcript-props';
+import { DubLengthBudget, DubReviewMark } from './dub-review-controls';
+import { reviewScope } from './dub-review';
+import { useSpeakerLabel } from './dub-speaker-names';
 
 export function DubTranscriptRow({
   busy,
@@ -60,6 +62,7 @@ export function DubTranscriptRow({
   setSelectedSegmentId,
   setSelectedSegmentIds,
   splitAtCursor,
+  generateTargets,
   index,
   segment,
 }: Pick<
@@ -92,19 +95,20 @@ export function DubTranscriptRow({
   | 'setSelectedSegmentId'
   | 'setSelectedSegmentIds'
   | 'splitAtCursor'
+  | 'generateTargets'
 > & { index: number; segment: DubSegment }) {
   const { t } = useTranslation();
   const translationError = getDubTranslationError(segment, code);
   const speechReady = readySpeechIds.has(segment.id);
-  const auditionReason = speechReady ? undefined : regenerationBlock;
   const issueSeverity = issueSeverities.get(segment.id);
+  const speakerName = useSpeakerLabel(session.jobId, segment.speaker_id || '');
   return (
     <article
       data-dub-row-id={segment.id}
       aria-current={selectedSegmentId === segment.id ? 'true' : undefined}
       onFocusCapture={() => setSelectedSegmentId(segment.id)}
       className={cn(
-        'group/segment relative isolate grid grid-cols-[3.25rem_minmax(0,1fr)] gap-x-2 px-2 py-3.5 transition-[background-color,box-shadow] after:pointer-events-none after:absolute after:right-2 after:bottom-0 after:left-[4.25rem] after:h-px after:bg-gradient-to-r after:from-border/65 after:via-border/35 after:to-transparent after:transition-opacity hover:bg-muted/[0.12] hover:after:opacity-100 focus-within:bg-muted/[0.16] focus-within:after:from-primary/45',
+        'group/segment relative isolate grid grid-cols-[3.25rem_minmax(0,1fr)] gap-x-2 px-2 py-1.5 transition-[background-color,box-shadow] after:pointer-events-none after:absolute after:right-2 after:bottom-0 after:left-[4.25rem] after:h-px after:bg-gradient-to-r after:from-border/65 after:via-border/35 after:to-transparent after:transition-opacity hover:bg-muted/[0.12] hover:after:opacity-100 focus-within:bg-muted/[0.16] focus-within:after:from-primary/45',
         issueSeverity === 'error' && 'bg-destructive/10 shadow-[inset_3px_0_0_var(--destructive)]',
         issueSeverity === 'warning' && 'bg-warning/10 shadow-[inset_3px_0_0_var(--warning)]',
         selectedSegmentId === segment.id &&
@@ -161,7 +165,7 @@ export function DubTranscriptRow({
               )}
             />
             <span className="truncate">
-              {segment.speaker_id || t('clone.voice_source')} &middot;{' '}
+              {speakerName || t('clone.voice_source')} &middot;{' '}
               {profiles.data?.find((profile) => profile.id === segment.profile_id)?.name ||
                 (segment.profile_id?.startsWith('auto:') ? t('clone.auto') : segment.profile_id) ||
                 t('clone.auto')}
@@ -279,41 +283,25 @@ export function DubTranscriptRow({
               {t('dub.verify')}
             </span>
           )}
-          <div className="ml-auto flex shrink-0 items-center gap-0.5 opacity-0 transition-opacity group-hover/segment:opacity-100 group-focus-within/segment:opacity-100">
-            <DisabledReason reason={auditionReason}>
-              {(describedBy) => (
-                <Button
-                  size="icon-xs"
-                  variant="ghost"
-                  disabled={
-                    busy ||
-                    !segment.text.trim() ||
-                    Boolean(session.recovery || auditionReason) ||
-                    Boolean(previewingSegmentId)
-                  }
-                  aria-label={t('dub.live_preview')}
-                  aria-describedby={describedBy}
-                  aria-busy={
-                    previewingSegmentId === segment.id || livePreview.liveSegmentId === segment.id
-                  }
-                  aria-pressed={livePreview.liveSegmentId === segment.id}
-                  className={cn(
-                    livePreview.liveSegmentId === segment.id && 'bg-primary/10 text-primary',
-                  )}
-                  onClick={() => {
-                    if (speechReady || !livePreviewEnabled) void previewDubSegment(segment);
-                    else if (!auditionReason) livePreview.onToggle(segment);
-                  }}
-                >
-                  {previewingSegmentId === segment.id ||
-                  livePreview.liveSegmentId === segment.id ? (
-                    <LoaderCircleIcon className="animate-spin" />
-                  ) : (
-                    <HeadphonesIcon />
-                  )}
-                </Button>
-              )}
-            </DisabledReason>
+          <DubReviewMark
+            segment={segment}
+            scope={reviewScope(session.jobId, code)}
+            line={index + 1}
+          />
+          <div className="flex shrink-0 items-center gap-0.5 opacity-0 transition-opacity group-hover/segment:opacity-100 group-focus-within/segment:opacity-100">
+            <DubRowAudioActions
+              busy={busy}
+              code={code}
+              generateTargets={generateTargets}
+              livePreview={livePreview}
+              livePreviewEnabled={livePreviewEnabled}
+              previewDubSegment={previewDubSegment}
+              previewingSegmentId={previewingSegmentId}
+              regenerationBlock={regenerationBlock}
+              segment={segment}
+              session={session}
+              speechReady={speechReady}
+            />
             <Menu.Root>
               <Menu.Trigger
                 disabled={busy || Boolean(session.recovery)}
@@ -390,7 +378,7 @@ export function DubTranscriptRow({
           </div>
         </div>
         {segment.text_original && segment.text_original !== segment.text && (
-          <p dir="auto" className="mx-2.5 mt-1 text-xs leading-relaxed text-muted-foreground">
+          <p dir="auto" className="mx-1.5 text-xs leading-snug text-muted-foreground">
             <HighlightedText
               text={segment.text_original}
               query={find.query}
@@ -399,34 +387,37 @@ export function DubTranscriptRow({
           </p>
         )}
         {editingSegmentId === segment.id ? (
-          <textarea
-            dir="auto"
-            data-segment-id={segment.id}
-            aria-label={t('clone.text_label') + ' ' + (index + 1)}
-            rows={1}
-            autoFocus
-            className="min-h-8 max-h-32 w-full resize-y overflow-y-auto rounded-md border border-input bg-background/35 px-2 py-1 text-sm leading-5 outline-none transition-[background-color,border-color,box-shadow] [field-sizing:content] focus-visible:ring-2 focus-visible:ring-ring"
-            disabled={busy || Boolean(session.recovery)}
-            value={segment.text}
-            onBlur={() => setEditingSegmentId(null)}
-            onKeyDown={(event) => {
-              if (event.key !== 'Escape' || isImeComposing(event)) return;
-              event.preventDefault();
-              const row = event.currentTarget.closest('[data-dub-row-id]');
-              setEditingSegmentId(null);
-              requestAnimationFrame(() =>
-                row?.querySelector<HTMLButtonElement>('button[data-segment-id]')?.focus(),
-              );
-            }}
-            onSelect={(event) =>
-              cursors.current.set(segment.id, event.currentTarget.selectionStart)
-            }
-            onChange={(event) => {
-              const text = event.target.value;
-              editDubCueText(segment.id, text);
-              livePreview.onEdit(segment, text);
-            }}
-          />
+          <>
+            <textarea
+              dir="auto"
+              data-segment-id={segment.id}
+              aria-label={t('clone.text_label') + ' ' + (index + 1)}
+              rows={1}
+              autoFocus
+              className="min-h-8 max-h-32 w-full resize-y overflow-y-auto rounded-md border border-input bg-background/35 px-2 py-1 text-sm leading-5 outline-none transition-[background-color,border-color,box-shadow] [field-sizing:content] focus-visible:ring-2 focus-visible:ring-ring"
+              disabled={busy || Boolean(session.recovery)}
+              value={segment.text}
+              onBlur={() => setEditingSegmentId(null)}
+              onKeyDown={(event) => {
+                if (event.key !== 'Escape' || isImeComposing(event)) return;
+                event.preventDefault();
+                const row = event.currentTarget.closest('[data-dub-row-id]');
+                setEditingSegmentId(null);
+                requestAnimationFrame(() =>
+                  row?.querySelector<HTMLButtonElement>('button[data-segment-id]')?.focus(),
+                );
+              }}
+              onSelect={(event) =>
+                cursors.current.set(segment.id, event.currentTarget.selectionStart)
+              }
+              onChange={(event) => {
+                const text = event.target.value;
+                editDubCueText(segment.id, text);
+                livePreview.onEdit(segment, text);
+              }}
+            />
+            <DubLengthBudget segment={segment} segments={session.segments} code={code} />
+          </>
         ) : (
           <button
             type="button"
@@ -434,7 +425,7 @@ export function DubTranscriptRow({
             aria-label={segment.text.trim() ? undefined : t('clone.text_label') + ' ' + (index + 1)}
             disabled={busy || Boolean(session.recovery)}
             className={cn(
-              'block min-h-10 w-full rounded-lg bg-transparent px-2.5 py-1.5 text-left text-[15px] leading-6 text-foreground/90 outline-none transition-[color,background-color,box-shadow] hover:bg-background/25 hover:text-foreground focus-visible:bg-background/35 focus-visible:text-foreground focus-visible:ring-2 focus-visible:ring-ring disabled:cursor-default disabled:opacity-60',
+              'block min-h-7 w-full rounded-md bg-transparent px-1.5 py-0.5 text-left text-sm leading-5 text-foreground/90 outline-none transition-[color,background-color,box-shadow] hover:bg-background/25 hover:text-foreground focus-visible:bg-background/35 focus-visible:text-foreground focus-visible:ring-2 focus-visible:ring-ring disabled:cursor-default disabled:opacity-60',
               selectedSegmentId === segment.id &&
                 'bg-background/25 text-foreground shadow-[inset_0_0_0_1px_color-mix(in_oklab,var(--border)_45%,transparent)]',
             )}

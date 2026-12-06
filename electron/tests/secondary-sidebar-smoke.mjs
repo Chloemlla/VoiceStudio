@@ -31,11 +31,11 @@ try {
       const sideCandidates = page.locator("[data-slot=secondary-sidebar]");
       await sideCandidates.first().waitFor({ state: "attached" });
       if (route === "dub") {
-        const switchProject = page.getByRole("button", { name: "Switch project", exact: true });
+        const projectSetup = page.getByRole("button", { name: "Project setup", exact: true });
         // Dubbing is kept alive between visits: it starts closed, then reopens as it was left.
-        const expanded = await switchProject.getAttribute("aria-expanded");
+        const expanded = await projectSetup.getAttribute("aria-expanded");
         if (width === 1920) assert.equal(expanded, "false");
-        if (expanded === "false") await switchProject.click();
+        if (expanded === "false") await projectSetup.click();
       }
       await sideCandidates.first().getByRole("separator").waitFor({ state: "visible" });
       const compactMain = page.locator("[data-slot=compact-main-sidebar]");
@@ -49,12 +49,12 @@ try {
         await page.locator('[data-slot="account-corner"] button .lucide-bell').count(),
         1,
       );
-      // The rail exposes its workspace groups, shortcuts menu, home and pinned destinations.
+      // The rail exposes its four groups (Voice, Stories, Dubbing, Automate) and four links (Home, Transcribe, Projects, Tools).
       const compactNav = compactMain.getByRole("navigation", {
         name: "Workspaces",
       });
       assert.equal(await compactNav.getByRole("button").count(), 4);
-      assert.equal(await compactNav.getByRole("link").count(), 3);
+      assert.equal(await compactNav.getByRole("link").count(), 4);
       assert.equal(
         await page.locator(".brand-sidebar:not([data-slot=compact-main-sidebar])")
           .count(),
@@ -120,19 +120,30 @@ try {
           `Dubbing transcript was squeezed to ${transcript?.width ?? 0}px at ${width}px viewport`,
         );
       }
-      await side.getByRole("button", { name: "Collapse pane", exact: true }).click();
-      assert.ok(
-        await side.evaluate(
-          (element) => element.getBoundingClientRect().width < 50,
-        ),
-      );
-      // Collapsed, the pane has one expand control and an empty titlebar row.
-      assert.equal(await side.locator("[data-slot=secondary-sidebar-header] button").count(), 0);
-      await side.locator("[data-slot=secondary-sidebar-expand]").click();
-      await page.waitForFunction((expected) =>
-        document.querySelector("[data-slot=secondary-sidebar]")?.getBoundingClientRect().width === expected,
-        expanded.width,
-      );
+      if (route === "dub") {
+        // Dubbing opens and closes its pane from the title bar: no header, no collapsed rail.
+        assert.equal(await side.locator("[data-slot=secondary-sidebar-header]").count(), 0);
+        const setup = page.getByRole("button", { name: "Project setup", exact: true });
+        if ((await setup.getAttribute("aria-expanded")) !== "true") await setup.click();
+        await setup.click();
+        await side.waitFor({ state: "hidden" });
+        await setup.click();
+        await side.waitFor({ state: "visible" });
+      } else {
+        await side.getByRole("button", { name: "Collapse pane", exact: true }).click();
+        assert.ok(
+          await side.evaluate(
+            (element) => element.getBoundingClientRect().width < 50,
+          ),
+        );
+        // Collapsed, the pane has one expand control and an empty titlebar row.
+        assert.equal(await side.locator("[data-slot=secondary-sidebar-header] button").count(), 0);
+        await side.locator("[data-slot=secondary-sidebar-expand]").click();
+        await page.waitForFunction((expected) =>
+          document.querySelector("[data-slot=secondary-sidebar]")?.getBoundingClientRect().width === expected,
+          expanded.width,
+        );
+      }
       assert.ok(
         await page.evaluate(
           () => document.documentElement.scrollWidth <= innerWidth,
@@ -175,8 +186,8 @@ try {
     await page.goto(baseUrl + "/#/" + route);
     await page.locator("[data-slot=compact-main-sidebar]").waitFor();
     if (route === "dub") {
-      const switchProject = page.getByRole("button", { name: "Switch project", exact: true });
-      if ((await switchProject.getAttribute("aria-expanded")) === "false") await switchProject.click();
+      const projectSetup = page.getByRole("button", { name: "Project setup", exact: true });
+      if ((await projectSetup.getAttribute("aria-expanded")) === "false") await projectSetup.click();
     }
     const side = page.locator("[data-slot=secondary-sidebar]").first();
     const narrowSide = await side.boundingBox();
