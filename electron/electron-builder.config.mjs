@@ -149,11 +149,18 @@ const notarizeMac =
 // signature is invalid, and quarantined downloads then fail as "damaged"
 // (#2763, #2829, #2681). Sign ad hoc explicitly when no Developer ID is supplied.
 const adhocSignMac = !isMacAppStore && !process.env.CSC_LINK;
+// App Store Connect needs a new CFBundleVersion for every upload of one version;
+// mac-app-store.yml passes the workflow run number. Other builds keep the version.
+const macBuildNumber = process.env.VOICESTUDIO_MAC_BUILD_NUMBER?.trim();
+if (macBuildNumber && !/^\d+$/.test(macBuildNumber)) {
+  throw new Error(`VOICESTUDIO_MAC_BUILD_NUMBER must be a whole number, got ${macBuildNumber}`);
+}
 
 /** @type {import('electron-builder').Configuration} */
 export default {
   appId: isMacAppStore ? storeIdentity.macAppStore.applicationId : APP_ID,
   productName: PRODUCT_NAME,
+  ...(isMacAppStore && macBuildNumber ? { buildVersion: macBuildNumber } : {}),
   extraMetadata: {
     version,
     productName: PRODUCT_NAME,
@@ -265,6 +272,15 @@ export default {
       NSMicrophoneUsageDescription: readFileSync(resolve(here, 'build/Info.plist'), 'utf8')
         .match(/<key>NSMicrophoneUsageDescription<\/key>\s*<string>([^<]+)<\/string>/)[1]
         .replaceAll('__APP_PRODUCT_NAME__', PRODUCT_NAME),
+      // Electron's MAS build reads ElectronTeamID for its sandboxed IPC group;
+      // the app only uses exempt (HTTPS/OS) encryption, which answers App
+      // Store Connect's export-compliance question for every upload.
+      ...(isMacAppStore
+        ? {
+            ElectronTeamID: storeIdentity.macAppStore.teamId,
+            ITSAppUsesNonExemptEncryption: false,
+          }
+        : {}),
     },
     // The CLI matrix selects one architecture per runner and updater feed.
     target: isMacAppStore ? ['mas'] : ['dmg', 'zip'],
