@@ -150,6 +150,18 @@ except ImportError:
 if sys.platform == "win32":
     os.environ.setdefault("HF_DEACTIVATE_ASYNC_LOAD", "1")
 
+# ── Hub kernels off (#4686) ─────────────────────────────────────────────────
+# When the optional `kernels` package is present, Transformers swaps layers
+# such as GELU for kernels downloaded from the Hub at load time, built for the
+# load device only (the activation kernel is CUDA-only). The shared TTS model
+# legitimately moves to CPU (offload after generation, a failed restore under
+# low VRAM, the ASR offload) and every generate on CPU then failed with
+# NotImplementedError until a restart. Eager layers run on every device, and
+# this also stops the load from fetching and running kernel binaries from the
+# Hub. Applied after .env and saved settings load so a user value such as
+# "1" wins; must precede any Transformers import.
+os.environ.setdefault("USE_HUB_KERNELS", "0")
+
 # The other half of that crash class is the read itself: transformers
 # memory-maps CPU checkpoint reads, and the first read through that mapping can
 # fault on Windows (#4142). Serve them with safetensors' pread backend instead.
@@ -672,7 +684,17 @@ def _phase_a_build_inner() -> None:
     # Preference damage must not prevent the backend from starting.
     try:
         from core.prefs import _load as _load_all_prefs, restore_env
-        restore_env(_load_all_prefs())
+        # Load the encrypted store when the first key is read, after the
+        # external-env snapshot and ordinary preferences have been restored.
+        def read_secret(key: str) -> str | None:
+            from services.settings_store import get_secret
+            return get_secret(key)
+
+        def write_secret(key: str, value: str) -> None:
+            from services.settings_store import set_secret
+            set_secret(key, value)
+
+        restore_env(_load_all_prefs(), read_secret=read_secret, write_secret=write_secret)
     except Exception:
         pass
     # MIOpen's default find mode runs an exhaustive algorithm search the first
