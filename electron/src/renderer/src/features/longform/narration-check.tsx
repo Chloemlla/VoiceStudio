@@ -102,7 +102,10 @@ export function NarrationSettings({
 
 function readReport(value: unknown) {
   if (!value || typeof value !== 'object') return;
-  const { checked, flagged, skipped, replaced, examples } = value as Record<string, unknown>;
+  const { checked, flagged, skipped, replaced, examples, quality, voice_checked } = value as Record<
+    string,
+    unknown
+  >;
   const count = (n: unknown): n is number =>
     typeof n === 'number' && Number.isSafeInteger(n) && n >= 0;
   if (
@@ -115,6 +118,8 @@ function readReport(value: unknown) {
   )
     return;
   return {
+    quality: count(quality) && quality <= 100 ? quality : undefined,
+    voiceChecked: count(voice_checked) && voice_checked <= checked ? voice_checked : undefined,
     checked,
     flagged,
     skipped,
@@ -125,7 +130,11 @@ function readReport(value: unknown) {
           .filter(
             (e) =>
               ((typeof e?.expected === 'string' && typeof e.heard === 'string') ||
-                (typeof e?.take === 'string' &&
+                ((typeof e?.take === 'string' ||
+                  (Array.isArray(e?.issues) && e.issues.length > 0) ||
+                  (Array.isArray(e?.pitch_hz) &&
+                    e.pitch_hz.length === 2 &&
+                    e.pitch_hz.every((hz: unknown) => Number.isSafeInteger(hz)))) &&
                   e.expected === undefined &&
                   e.heard === undefined)) &&
               Number.isFinite(e.start_s) &&
@@ -198,7 +207,7 @@ export function NarrationReview({
                 <>
                   {' '}
                   ·{' '}
-                  {row.flagged
+                  {row.flagged || row.skipped
                     ? t('dub.qc_result', { flagged: row.flagged, total: row.checked })
                     : t('dub.qc_clean', { total: row.checked })}
                 </>
@@ -216,6 +225,20 @@ export function NarrationReview({
                 </>
               )}
             </div>
+            {(row.quality !== undefined || row.voiceChecked !== undefined) && (
+              <div className="flex flex-wrap gap-x-3 text-muted-foreground tabular-nums">
+                {row.quality !== undefined && (
+                  <span>
+                    {t('performanceProfile.quality')} · {row.quality}/100
+                  </span>
+                )}
+                {row.voiceChecked !== undefined && (
+                  <span>
+                    {t('nav.voice')} · {row.voiceChecked}/{row.checked}
+                  </span>
+                )}
+              </div>
+            )}
             {row.examples.map((e, j) => (
               <div key={j} className="mt-1 border-l-2 border-primary/50 pl-2">
                 <button
@@ -230,16 +253,33 @@ export function NarrationReview({
                   <span className="sr-only">{t('player.play')} </span>
                   {formatClock(row.start + e.start_s)}
                 </button>
+                {Array.isArray(e.issues) &&
+                  (['voice', 'clipping', 'silence', 'invalid'] as const).map((issue) =>
+                    e.issues.includes(issue) ? (
+                      <span key={issue} className="ms-2">
+                        {issue === 'voice' ? t('dub.voice_match') : t(`audioQuality.${issue}`)}
+                      </span>
+                    ) : null,
+                  )}
+                {Array.isArray(e.pitch_hz) &&
+                  e.pitch_hz.length === 2 &&
+                  e.pitch_hz.every((hz: unknown) => Number.isSafeInteger(hz)) && (
+                    <span className="ms-2 tabular-nums">
+                      {t('clone.cat_Pitch')} · {e.pitch_hz[0]} Hz → {e.pitch_hz[1]} Hz
+                    </span>
+                  )}
                 {typeof e.expected === 'string' && (
                   <>
                     <div>
                       <span className="text-muted-foreground">{t('audiobook.script')} · </span>
                       {e.expected}
                     </div>
-                    <div>
-                      <span className="text-muted-foreground">{t('convert.transcript')} · </span>
-                      {e.heard || '—'}
-                    </div>
+                    {e.expected !== e.heard && (
+                      <div>
+                        <span className="text-muted-foreground">{t('convert.transcript')} · </span>
+                        {e.heard || '—'}
+                      </div>
+                    )}
                   </>
                 )}
                 {onApply &&

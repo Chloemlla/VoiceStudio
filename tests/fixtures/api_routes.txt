@@ -95,6 +95,7 @@ GET /community/items/{item_id}/preview
 GET /community/manifest
 GET /community/sources
 GET /community/submit-url
+GET /convert/singing/status
 GET /demo/dubbing/status
 GET /dictation/models
 GET /dictation/prefs
@@ -273,6 +274,8 @@ POST /calls/{call_id}/takeover
 POST /clean-audio
 POST /community/items/{item_id}/use
 POST /convert
+POST /convert/preview
+POST /convert/singing
 POST /demo/dubbing/download
 POST /design/describe
 POST /dictation/import
@@ -379,6 +382,7 @@ POST /pronunciation/parse-pls
 POST /pronunciation/test
 POST /setup/warmup
 POST /stories/encode
+POST /stories/soundtrack
 POST /system/crash/ack
 POST /system/diagnostic-bundle
 POST /system/flush-memory
