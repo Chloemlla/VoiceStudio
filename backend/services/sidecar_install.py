@@ -59,7 +59,7 @@ import tempfile
 import threading
 import time
 from collections import deque
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, replace
 from pathlib import Path
 from typing import Callable, Iterable, NamedTuple, Optional
 
@@ -188,6 +188,11 @@ class SidecarSpec:
     # tested. It must match upstream's own pin: a sidecar never takes the main
     # app's ROCm stack, whose torch an upstream pin may reject (#4760).
     upstream_torch: str = ""
+    # Full ROCm torch pin for an upstream that installs torch through an extra
+    # and never imports torchaudio (ACE Music), e.g. "torch==2.14.0+rocm7.2".
+    # Linux ROCm hosts get this pin and its PyTorch index; other hosts keep
+    # install_args.
+    rocm_torch: str = ""
     # torch/torchaudio pins for an upstream that leaves torch unpinned. Left
     # to the resolver, PyPI's newest torch (CPU-only on Windows) pairs with a
     # CUDA torchaudio from the other index. The host picks the build of the
@@ -201,6 +206,10 @@ class SidecarSpec:
     weights_allow_patterns: tuple[str, ...] = ()
     # Exact files for a platform-specific selection, also checked offline on reuse.
     weights_manifest: tuple[tuple[str, int], ...] = ()
+    # Manifest of an earlier release that is still a valid installed engine.
+    # An install holding these files stays usable; a repair downloads the
+    # extra entries in weights_manifest without invalidating the old install.
+    weights_manifest_legacy: tuple[tuple[str, int], ...] = ()
     # Require the completion marker the import probe writes. Only IndexTTS,
     # installed before the marker existed, opts out.
     requires_install_marker: bool = True
@@ -366,13 +375,17 @@ def _spec_rocm_torch_args(spec: "SidecarSpec") -> Optional[list[str]]:
     index = _rocm_index_url()
     if index is None:
         return None
+    custom = bool(os.environ.get("OMNIVOICE_TORCH_INDEX"))
+    if spec.rocm_torch:
+        from services.rocm_sidecar_index import rocm_torch_only_args
+
+        return rocm_torch_only_args(index, spec.rocm_torch, custom=custom)
     versions = _spec_torch_versions(spec)
     if versions is None:
         return None
     from services.rocm_sidecar_index import rocm_torch_args
 
-    return rocm_torch_args(index, *versions,
-                           custom=bool(os.environ.get("OMNIVOICE_TORCH_INDEX")))
+    return rocm_torch_args(index, *versions, custom=custom)
 
 
 def _rocm_host_requested() -> bool:
@@ -584,7 +597,7 @@ def _pyworld_install_args(
 ) -> tuple[str, ...]:
     """How CosyVoice's environment gets PyWORLD.
 
-    Upstream publishes a Python 3.10 wheel of the release we pin for Windows
+    Upstream publishes a Python 3.11 wheel of the release we pin for Windows
     x64 only. Using it there means no Visual Studio, whose detection fails even
     on machines that have it (#4853). Everywhere else it is built from source.
     """
@@ -800,18 +813,23 @@ SPECS: dict[str, SidecarSpec] = {
         source_revision="929bfb7546387d5b4a5ef3135612af0c768a3977",
         source_required_path="acemusic/generate.py",
         venv_args=("--python", "3.12"),
-        install_args=("-e", "{checkout}[mlx]") if ace_music.MLX else ("-e", "{checkout}", "torch>=2.14"),
+        # The pytorch extra brings torch, flash-linear-attention for the DiT and
+        # compressed-tensors for the captured-graph language model.
+        install_args=("-e", "{checkout}[mlx]") if ace_music.MLX else ("-e", "{checkout}[pytorch]"),
+        rocm_torch="" if ace_music.MLX else "torch==2.14.0+rocm7.2",
         weights_repo_id=ace_music.REPO,
         weights_manifest=tuple(ace_music.WEIGHTS),
+        weights_manifest_legacy=tuple(ace_music.CORE_WEIGHTS) if not ace_music.MLX else (),
         weights_revision="24af681c6be59f85cca8213a898de2e0b854ea04",
         weights_config_names=("config.json",),
         weights_allow_patterns=("LICENSE", "LICENSE-APACHE-2.0.txt", "config.json",
-                                "decoder/*", "dit/*", f"{ace_music.LM}/*"),
+                                "decoder/*", "dit/*", f"{ace_music.LM}/*")
+                               + (() if ace_music.MLX else ("lm-int4/*",)),
         docs_path="docs/engines/ace-music-flash.md",
         host_supported=_no_intel_mac(
             "ACE Music v1 Flash needs a PyTorch version that has no Intel Mac build."
         ),
-        required_bytes=(13 if ace_music.MLX else 21) * _GIB,
+        required_bytes=(13 if ace_music.MLX else 23) * _GIB,
         weights_bytes=sum(size for _, size in ace_music.WEIGHTS),
         dependency_bytes=(2 if ace_music.MLX else 8) * _GIB,
         temporary_free_bytes=2 * _GIB,
@@ -1042,9 +1060,12 @@ SPECS: dict[str, SidecarSpec] = {
                 required_path="src/dio.cpp",
             ),
         ),
-        venv_args=("--python", "3.10"),
+        venv_args=("--python", "3.11"),
+        # The pinned transformers has no Python 3.10 release: a repair of an
+        # older environment rebuilds it.
+        compatible_python=("3.11",),
         install_args=("-r", _COSYVOICE_REQUIREMENTS, *_pyworld_install_args()),
-        install_revision="rocm-routing-v5",
+        install_revision="python311-v6",
         torch_pins=("torch==2.7.0", "torchaudio==2.7.0"),
         weights_repo_id="FunAudioLLM/Fun-CosyVoice3-0.5B-2512",
         weights_revision="29e01c4e8d000f4bcd70751be16fa94bf3d85a18",
@@ -1837,6 +1858,11 @@ def _healthy(spec: SidecarSpec, *, check_rocm: bool = True) -> bool:
         return False
     if spec.weights_repo_id and not _weights_present(spec):
         return False
+    # A legacy install stays valid (check_rocm=False asks "is it usable?"),
+    # but the full health check offers the repair that fetches manifest files
+    # added since, such as ACE Music's INT4 language model.
+    if check_rocm and spec.weights_manifest_legacy and not _weights_present(spec, complete=True):
+        return False
     # Weights left by an earlier run do not prove this run's dependencies
     # finished; only the marker the import probe writes does. IndexTTS
     # predates the marker and keeps its weights check, so no existing install
@@ -1868,13 +1894,32 @@ def _install_marker_valid(spec: SidecarSpec, checkout: Path) -> bool:
     try:
         lines = marker.read_text(encoding="utf-8").splitlines()
         accepted = {spec.install_revision}
-        # v5 changes only requirements comments and external Torch selection.
-        # Keep working v4 installs; _healthy separately enforces HIP on AMD.
-        if spec.engine_id == "cosyvoice" and spec.install_revision == "rocm-routing-v5":
-            accepted.add("security-floors-v4")
+        # v5 changed only requirements comments and external Torch selection,
+        # v6 raised transformers past a flaw in its `serve` command, which
+        # VoiceStudio never runs. Keep both working instead of asking for a
+        # multi-GB reinstall; _healthy separately enforces HIP on AMD.
+        if spec.engine_id == "cosyvoice" and spec.install_revision == "python311-v6":
+            accepted.update(("security-floors-v4", "rocm-routing-v5"))
         return len(lines) == 2 and lines[0] == spec.probe_module and lines[1] in accepted
     except (OSError, UnicodeError):
         return False
+
+
+# Settings and the install worker must agree on the running and next-start
+# checkout. The preferences lock alone only protects the file.
+_selection_lock = threading.RLock()
+
+
+def save_selection(key: str, value: str) -> None:
+    """Save a managed or desktop-authorized sidecar folder, or clear it."""
+    from core import prefs
+    with _selection_lock:
+        if value:
+            prefs.set_(f"env.{key}", value)
+            os.environ[key] = value
+        else:
+            prefs.delete(f"env.{key}")
+            os.environ.pop(key, None)
 
 
 def _persist(spec: SidecarSpec) -> None:
@@ -1882,9 +1927,7 @@ def _persist(spec: SidecarSpec) -> None:
     use, prefs.json ``env.*`` for the next launch, and invalidate the
     engine's memoised venv resolution so it re-probes without a restart."""
     checkout = managed_checkout(spec)
-    from core import prefs
-    prefs.set_(f"env.{spec.env_var}", str(checkout))
-    os.environ[spec.env_var] = str(checkout)
+    save_selection(spec.env_var, str(checkout))
     try:
         spec.invalidate()
     except Exception:
@@ -2020,11 +2063,12 @@ def uninstall(engine_id: str) -> dict:
     # The install is unusable either way, so clear its configuration below, but
     # never report a delete that left gigabytes behind as done.
     leftover = root.exists()
-    if env_dir:  # only ever the managed checkout at this point
-        os.environ.pop(spec.env_var, None)
     from core import prefs
-    if prefs.get(f"env.{spec.env_var}") in {str(path) for path in managed_paths}:
-        prefs.delete(f"env.{spec.env_var}")
+    with _selection_lock:
+        if prefs.get(f"env.{spec.env_var}") in {str(path) for path in managed_paths}:
+            prefs.delete(f"env.{spec.env_var}")
+        if env_dir and os.environ.get(spec.env_var) == env_dir:
+            os.environ.pop(spec.env_var, None)
     try:
         spec.invalidate()
     except Exception:
@@ -2047,8 +2091,45 @@ def uninstall(engine_id: str) -> dict:
 # ── Worker ─────────────────────────────────────────────────────────────────
 
 
+def _cosyvoice_only_needs_weights(spec: SidecarSpec, job: dict) -> bool:
+    """Resume in place when the verified environment and all sources are intact."""
+    if spec.engine_id != "cosyvoice" or not spec.weights_repo_id:
+        return False
+    checkout = managed_checkout(spec)
+    if not (
+        checkout.is_dir()
+        and not _weights_present(spec)
+        and _healthy(replace(spec, weights_repo_id=None))
+        and all(_extra_source_present(extra, checkout / extra.path) for extra in spec.extra_sources)
+    ):
+        return False
+    # A dependency may have disappeared since the last successful install.
+    # Check the actual imports without rewriting the legacy recipe marker.
+    try:
+        _probe_venv_import(spec, checkout)
+    except _StepError:
+        _log(job, "CosyVoice import check failed. Repairing the Python environment first.")
+        return False
+    return True
+
+
+def _cosyvoice_needs_separate_repair(spec: SidecarSpec) -> bool:
+    """Keep the old Python until a replacement works, even if weights are missing."""
+    if spec.engine_id != "cosyvoice":
+        return False
+    checkout = managed_checkout(spec)
+    venv = checkout / ".venv"
+    if _venv_broken(venv):
+        return False
+    # An incomplete source tree is removed before the interpreter check.
+    return not _source_present(spec, checkout) or not _existing_venv_compatible(
+        spec, _venv_python(venv)
+    )
+
+
 def _run_install(spec: SidecarSpec, job: dict) -> None:
     stage = None
+    require_rocm = False
     promotion_started = False
     original_checkout = None
     expected_env = job.get("_expected_env", os.environ.get(spec.env_var))
@@ -2066,7 +2147,16 @@ def _run_install(spec: SidecarSpec, job: dict) -> None:
             if _user_managed_dir(spec) is not None:
                 raise _StepError("The engine now points to a user-managed install.",
                                  "Repair that installation manually or restore the managed path.")
-            if job.get("_preserve_existing") or (_healthy(spec, check_rocm=False) and _spec_rocm_torch_args(spec) is not None):
+            rocm_repair = job.get("_preserve_existing") or (
+                _healthy(spec, check_rocm=False) and _spec_rocm_torch_args(spec) is not None
+            )
+            weights_only = not rocm_repair and _cosyvoice_only_needs_weights(spec, job)
+            job["_weights_only"] = weights_only
+            if not weights_only and (rocm_repair or _cosyvoice_needs_separate_repair(spec)):
+                # A staged repair can also be a legacy-weight upgrade on a
+                # host that does not use ROCm at all; only demand the ROCm
+                # torch when this host's installer actually asks for it.
+                require_rocm = _spec_rocm_torch_args(spec) is not None
                 from core import prefs
                 from services.sidecar_generations import new_generation
                 if prefs.is_env_shadowed(spec.env_var):
@@ -2084,21 +2174,32 @@ def _run_install(spec: SidecarSpec, job: dict) -> None:
             step = _job_step(job, step_id)
             step["state"] = "running"
             try:
+                if weights_only:
+                    if os.environ.get(spec.env_var) != expected_env:
+                        raise _StepError("The selected engine path changed during repair.",
+                                         "The newer selection was kept; retry only if needed.")
+                    if step_id in {"fetch_source", "create_venv", "install_deps", "verify"}:
+                        step.update(state="done", detail="Using the verified CosyVoice installation")
+                        continue
                 if step_id == "fetch_source" and stage is not None:
                     from services.sidecar_generations import copy_preserved_checkout
                     if os.environ.get(spec.env_var) != expected_env:
                         raise _StepError("The selected engine path changed during repair.",
                                          "The newer selection was kept; retry only if needed.")
                     copy_preserved_checkout(original_checkout, managed_checkout(spec), managed_root(spec))
-                if step_id == "persist" and stage is not None and os.environ.get(spec.env_var) != expected_env:
-                    raise _StepError("The selected engine path changed during repair.",
-                                     "The newer selection was kept; retry only if needed.")
-                if step_id == "persist" and stage is not None and not _venv_torch_is_rocm(managed_checkout(spec) / ".venv"):
+                if (step_id == "persist" and stage is not None and require_rocm
+                        and not _venv_torch_is_rocm(managed_checkout(spec) / ".venv")):
                     raise _StepError("The replacement does not contain ROCm Torch.",
                                      "Check the selected package index and retry; the existing engine remains available.")
-                if step_id == "persist" and stage is not None:
-                    promotion_started = True
-                fn(spec, job)
+                if step_id == "persist":
+                    with _selection_lock:
+                        if os.environ.get(spec.env_var) != expected_env:
+                            raise _StepError("The selected engine path changed during repair.",
+                                             "The newer selection was kept; retry only if needed.")
+                        promotion_started = stage is not None
+                        fn(spec, job)
+                else:
+                    fn(spec, job)
             except _StepError:
                 step["state"] = "error"
                 raise
@@ -2134,7 +2235,8 @@ def _run_install(spec: SidecarSpec, job: dict) -> None:
 
 
 def _step_preflight(spec: SidecarSpec, job: dict) -> None:
-    if _locate_uv() is None:
+    weights_only = job.get("_weights_only", False)
+    if not weights_only and _locate_uv() is None:
         raise _StepError(
             "uv was not found (checked the bundled path via OMNIVOICE_BUNDLED_UV, "
             "then PATH).",
@@ -2146,8 +2248,9 @@ def _step_preflight(spec: SidecarSpec, job: dict) -> None:
         raise _StepError(err, "Free up disk space (or move VoiceStudio's data directory "
                               "to a larger volume) and retry.")
     managed_root(spec).mkdir(parents=True, exist_ok=True)
-    _job_step(job, "preflight")["detail"] = "uv found, disk space OK"
-    _log(job, "Preflight OK — uv resolved and enough free disk space.")
+    detail = "disk space OK" if weights_only else "uv found, disk space OK"
+    _job_step(job, "preflight")["detail"] = detail
+    _log(job, f"Preflight OK — {detail}.")
 
 
 def _step_fetch_source(spec: SidecarSpec, job: dict) -> None:
@@ -2771,11 +2874,8 @@ def _run_uv_install_with_stall_retry(job: dict, argv: list[str], env: "dict[str,
     )
 
 
-def _step_verify(spec: SidecarSpec, job: dict) -> None:
-    checkout = managed_checkout(spec)
+def _probe_venv_import(spec: SidecarSpec, checkout: Path) -> None:
     py = _venv_python(checkout / ".venv")
-    _log(job, f"Verifying `import {spec.probe_module}` inside the venv …")
-    (checkout / _PREVIOUS_MARKER).unlink(missing_ok=True)
     try:
         probe = (
             _expand(spec.probe_code, checkout)
@@ -2800,6 +2900,13 @@ def _step_verify(spec: SidecarSpec, job: dict) -> None:
             "partial installs. If it keeps failing, use the manual install in "
             "the engine docs.",
         )
+
+
+def _step_verify(spec: SidecarSpec, job: dict) -> None:
+    checkout = managed_checkout(spec)
+    _log(job, f"Verifying `import {spec.probe_module}` inside the venv …")
+    (checkout / _PREVIOUS_MARKER).unlink(missing_ok=True)
+    _probe_venv_import(spec, checkout)
     _job_step(job, "verify")["detail"] = f"import {spec.probe_module} OK"
     marker_text = f"{spec.probe_module}\n"
     if spec.install_revision:
@@ -2816,10 +2923,16 @@ def _step_verify(spec: SidecarSpec, job: dict) -> None:
 _WEIGHTS_COMPLETE_MARKER = ".omnivoice_weights_complete"
 
 
-def _weights_present(spec: SidecarSpec) -> bool:
+def _weights_present(spec: SidecarSpec, *, complete: bool = False) -> bool:
     """True only for a COMPLETED weights download: the completion marker
     plus a sanity floor (the expected config + one ≥5 MB weight file — the same
-    truncated-download floor the model store uses)."""
+    truncated-download floor the model store uses).
+
+    With ``complete=True`` every entry of ``weights_manifest`` must be present.
+    Otherwise an install that still holds the earlier release's
+    ``weights_manifest_legacy`` counts as usable and only offers the repair
+    that fetches the new files.
+    """
     wdir = managed_checkout(spec) / spec.weights_subdir
     try:
         marker = (wdir / _WEIGHTS_COMPLETE_MARKER).read_text(encoding="utf-8").splitlines()
@@ -2829,9 +2942,13 @@ def _weights_present(spec: SidecarSpec) -> bool:
     actual = marker[:2] if len(marker) >= 2 else marker + [""]
     if actual != expected:
         return False
-    if spec.weights_manifest:
-        return not _missing_weight_files(wdir, spec.weights_manifest)
-    return _weights_floor_ok(wdir, config_names=spec.weights_config_names)
+    if not spec.weights_manifest:
+        return _weights_floor_ok(wdir, config_names=spec.weights_config_names)
+    if not _missing_weight_files(wdir, spec.weights_manifest):
+        return True
+    if not complete and spec.weights_manifest_legacy:
+        return not _missing_weight_files(wdir, spec.weights_manifest_legacy)
+    return False
 
 
 def _missing_weight_files(
@@ -2879,7 +2996,9 @@ def _step_fetch_weights(spec: SidecarSpec, job: dict) -> None:
         step["state"] = "skipped"
         step["detail"] = "engine has no bundled-weights requirement"
         return
-    if _weights_present(spec):
+    # A legacy install is usable, but a repair must still fetch the manifest
+    # entries added since (e.g. ACE Music's INT4 language model).
+    if _weights_present(spec, complete=True):
         step["state"] = "done"
         step["detail"] = "weights already present"
         _log(job, "Model weights already present — skipping download.")
