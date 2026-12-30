@@ -18,6 +18,7 @@ import posixpath
 import re
 import zipfile
 import zlib
+from collections import Counter
 from dataclasses import dataclass
 from typing import Optional
 from html.parser import HTMLParser
@@ -191,6 +192,10 @@ def _follows_a_word(parts: list[str], end: int) -> bool:
     return False
 
 
+# Ruby markup repeats its base text: the reading, and brackets for old browsers.
+_RUBY_READINGS = {"rt", "rp", "rtc"}
+
+
 class _TextExtractor(HTMLParser):
     """Extract a chapter heading, visible prose, and EPUB semantic types."""
 
@@ -221,6 +226,7 @@ class _TextExtractor(HTMLParser):
         self._pagebreak_depth = 0
         self._note_depth = 0
         self._sup_depth = 0
+        self._reading_depth = 0
         self.has_notes = False
         self.has_note_list = False
         self.note_count = 0
@@ -286,8 +292,27 @@ class _TextExtractor(HTMLParser):
         else:
             self._pending_page_gap = True
 
+    def _end_unclosed_readings(self, tag: str) -> None:
+        """Close ruby readings whose optional end tag was left out before ``tag``."""
+        if tag in {"rt", "rp"}:
+            ended = {"rt", "rp"}
+        elif tag in {"rb", "rtc"} or (tag in self._BREAK and tag != "br"):
+            ended = _RUBY_READINGS  # a block can't be part of a reading: keep its text
+        else:
+            return
+        unclosed: list[str] = []
+        for frame in reversed(self._elements):
+            if frame[0] == "ruby" and tag not in self._BREAK:
+                break  # readings around a nested ruby stay open
+            if frame[0] in ended:
+                unclosed.append(frame[0])
+        for name in unclosed:
+            self.handle_endtag(name)
+
     def handle_starttag(self, tag: str, attrs: list[tuple[str, str | None]]) -> None:
         tag = tag.lower()
+        if self._reading_depth:
+            self._end_unclosed_readings(tag)
         namespaces = dict(self._elements[-1][1] if self._elements else {"epub": self._EPUB_NS})
         for name, value in attrs:
             if name.startswith("xmlns:"):
@@ -316,6 +341,7 @@ class _TextExtractor(HTMLParser):
                 self._sup_depth += 1
                 for ref in self._note_refs[-1:]:
                     ref.raised = True
+            self._reading_depth += tag in _RUBY_READINGS
             self._open_note_ref(tag, attrs, types)
         if is_hidden:
             self._skip_depth += 1
@@ -341,7 +367,7 @@ class _TextExtractor(HTMLParser):
             self._title_parts = []
         if tag in self._HEADINGS and not self.has_prose:
             self._headings.append("\n")
-        if tag in self._BREAK and not is_pagebreak and not self._skip_depth and not self._pagebreak_depth and not was_in_note:
+        if tag in self._BREAK and not is_pagebreak and not self._skip_depth and not self._pagebreak_depth and not was_in_note and not self._reading_depth:
             if not (self._in_title and tag == self._title_tag):
                 self._separator(tag)
 
@@ -361,6 +387,7 @@ class _TextExtractor(HTMLParser):
             # Its parent ended first. Inside another note that changes nothing.
             self._broken_notes.update(frame[4] for frame in removed if frame[4])
         self._sup_depth -= sum(frame[0] == "sup" for frame in removed)
+        self._reading_depth -= sum(frame[0] in _RUBY_READINGS for frame in removed)
         self._close_note_refs()
 
         if self._in_title and tag == self._title_tag:
@@ -381,7 +408,7 @@ class _TextExtractor(HTMLParser):
     def handle_data(self, data: str) -> None:
         if self._pagebreak_depth or self._note_depth or any(frame[0] in {"script", "style"} for frame in self._elements):
             return
-        if self._skip_depth and not self._in_title:
+        if self._reading_depth or (self._skip_depth and not self._in_title):
             return
         if self._pending_page_gap:
             destination = self._title_parts if self._in_title else self._parts
@@ -554,6 +581,23 @@ def _landmarks_start(navs, nav_dir: str, type_attribute: str, local_name) -> Opt
     return None
 
 
+def _label_text(label: ET.Element) -> str:
+    """Text of a navigation label, without ruby readings."""
+    parts: list[str] = []
+    pending: list[ET.Element | str] = [label]
+    while pending:
+        node = pending.pop()
+        if isinstance(node, str):
+            parts.append(node)
+            continue
+        for child in reversed(node):
+            pending.append(child.tail or "")
+            if child.tag.rsplit("}", 1)[-1] not in _RUBY_READINGS:
+                pending.append(child)
+        pending.append(node.text or "")
+    return "".join(parts)
+
+
 def _toc_titles(
     zf: zipfile.ZipFile, base: str, nav_hrefs: list[str], names: set[str], budget: _ReadBudget
 ) -> tuple[dict[str, str], Optional[str]]:
@@ -604,7 +648,7 @@ def _toc_titles(
             for scope in scopes:
                 for anchor in scope.iter():
                     if local_name(anchor) == "a" and anchor.get("href"):
-                        pairs.append((anchor.get("href"), "".join(anchor.itertext())))
+                        pairs.append((anchor.get("href"), _label_text(anchor)))
             if body_start is None:
                 body_start = _landmarks_start(navs, nav_dir, type_attribute, local_name)
         for src, label in pairs:
@@ -818,6 +862,50 @@ def epub_to_chapter_script(
 # Page-count ceiling for PDF ingestion — a defence against a pathological
 # document tying up the worker. 5000 pages comfortably covers any real book.
 _PDF_MAX_PAGES = 5000
+# A line holding only a page number: "12", "- 12 -", "Page 12", "12 / 300".
+_PAGE_NUMBER_RE = re.compile(
+    r"([-\u2013\u2014] ?)?(?:page )?(?P<number>[0-9]{1,4})(?: of [0-9]{1,4}| ?/ ?[0-9]{1,4})?(?(1) ?[-\u2013\u2014])",
+    re.IGNORECASE,
+)
+_PAGE_NUMBER_LINE_MAX = 24
+
+
+def _page_number(line: str) -> int | None:
+    line = line.strip()
+    found = _PAGE_NUMBER_RE.fullmatch(line) if len(line) <= _PAGE_NUMBER_LINE_MAX else None
+    return int(found["number"]) if found else None
+
+
+def _drop_page_numbers(pages: list[str]) -> list[str]:
+    """Remove the printed page number from the first or last line of each page.
+
+    A lone number may as well be a chapter number or a year, so it only counts
+    as a page number when it runs along with the pages: the difference to the
+    page's place in the file has to be the same on several of them. Numbers
+    from 1000 up can't establish that by themselves, because a page per year
+    looks just the same.
+    """
+    found: list[dict[bool, int]] = []  # per page: at the top? -> offset
+    votes: Counter[int] = Counter()
+    for index, page in enumerate(pages):
+        numbers = {
+            True: _page_number(page.partition("\n")[0]),
+            False: _page_number(page.rpartition("\n")[2]),
+        }
+        found.append({top: n - index for top, n in numbers.items() if n is not None})
+        votes.update({n - index for n in numbers.values() if n is not None and n < 1000})
+    needed = max(2, min(3, len(pages) - 1))
+    found = [{top: off for top, off in page.items() if votes[off] >= needed} for page in found]
+    at_top = sum(True in page for page in found) > sum(False in page for page in found)
+
+    out = []
+    for page, offsets in zip(pages, found):
+        if offsets:
+            # One number a page: a second one belongs to the text.
+            top = at_top if at_top in offsets else not at_top
+            page = page.partition("\n")[2] if top else page.rpartition("\n")[0]
+        out.append(page.strip())
+    return out
 
 
 def pdf_to_chapter_script(data: bytes, *, max_pages: int = _PDF_MAX_PAGES) -> str:
@@ -826,6 +914,7 @@ def pdf_to_chapter_script(data: bytes, *, max_pages: int = _PDF_MAX_PAGES) -> st
     Extracts the embedded text layer page-by-page (in page order), joins it,
     and runs it through :func:`chapterize_plaintext` so ``Chapter N`` /
     ``Prologue`` lines become headings — same grammar EPUB and plaintext emit.
+    Printed page numbers are left out.
     Unlike EPUB this needs a real parser (``pypdf``, pure-Python, no native
     deps → identical on every platform).
 
@@ -868,11 +957,11 @@ def pdf_to_chapter_script(data: bytes, *, max_pages: int = _PDF_MAX_PAGES) -> st
         try:
             text = page.extract_text() or ""
         except Exception:  # noqa: BLE001 — one bad page shouldn't kill the import
-            continue
-        if text.strip():
-            parts.append(text)
+            text = ""
+        parts.append(text.strip())  # kept when empty: page numbers count on
 
-    if not parts:
+    text = "\n\n".join(filter(None, _drop_page_numbers(parts)))
+    if not text:
         raise ValueError(
             "no extractable text — this looks like a scanned or image-only PDF")
-    return chapterize_plaintext("\n\n".join(parts))
+    return chapterize_plaintext(text)
